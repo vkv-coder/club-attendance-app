@@ -35,11 +35,24 @@ function doPost(e) {
     .setMimeType(ContentService.MimeType.JSON);
 }
 
+// Actions reachable before a session exists.
+const PUBLIC_ACTIONS = ['checkUser', 'forgotPassword', 'resetPassword', 'signupClub'];
+
 function handleRequest(e) {
   const params   = e.parameter || {};
   const postData = e.postData ? JSON.parse(e.postData.contents || '{}') : {};
   const p        = Object.keys(postData).length > 1 ? postData : params;
   const action   = p.action;
+
+  // Every action except the 4 pre-login ones must present a real session
+  // token issued by checkUser/signupClub. The resolved {email, clubId,
+  // role} below is what every handler actually trusts from this point on
+  // - never p.clubId/p.email, which is just whatever the browser claims.
+  let ctx = null;
+  if (PUBLIC_ACTIONS.indexOf(action) < 0) {
+    ctx = _requireSession(p.sessionToken);
+    if (!ctx) return { success: false, error: 'Session expired. Please log in again.', sessionExpired: true };
+  }
 
   let result;
   try {
@@ -48,33 +61,33 @@ function handleRequest(e) {
       case 'forgotPassword':     result = forgotPassword(p.email); break;
       case 'resetPassword':      result = resetPassword(p.email, p.otp, p.newPassword); break;
       case 'signupClub':         result = signupClub(p); break;
-      case 'getSettings':        result = getSettings(p.clubId); break;
-      case 'getMembers':         result = getMembers(p.clubId); break;
-      case 'getMeetings':        result = getMeetings(p.clubId); break;
-      case 'addMeeting':         result = addMeeting(p); break;
-      case 'updateMeeting':      result = updateMeeting(p); break;
-      case 'deleteMeeting':      result = deleteMeeting(p.meetingId, p.clubId); break;
-      case 'getAttendance':      result = getAttendance(p.meetingId); break;
+      case 'getSettings':        result = getSettings(ctx.clubId); break;
+      case 'getMembers':         result = getMembers(ctx.clubId); break;
+      case 'getMeetings':        result = getMeetings(ctx.clubId); break;
+      case 'addMeeting':         result = addMeeting(p, ctx); break;
+      case 'updateMeeting':      result = updateMeeting(p, ctx); break;
+      case 'deleteMeeting':      result = deleteMeeting(p.meetingId, ctx); break;
+      case 'getAttendance':      result = getAttendance(p.meetingId, ctx); break;
       case 'saveAttendance': {
         if (typeof p.records === 'string') p.records = JSON.parse(p.records);
-        result = saveAttendance(p); break;
+        result = saveAttendance(p, ctx); break;
       }
-      case 'getTodayEvents':     result = getTodayEvents(p.clubId); break;
-      case 'getMonthlyAnalysis': result = getMonthlyAnalysis(p.month, p.year, p.clubId); break;
-      case 'addMember':          result = addMember(p); break;
-      case 'updateMember':       result = updateMember(p); break;
-      case 'deleteMember':       result = deleteMember(p.memberId, p.clubId); break;
+      case 'getTodayEvents':     result = getTodayEvents(ctx.clubId); break;
+      case 'getMonthlyAnalysis': result = getMonthlyAnalysis(p.month, p.year, ctx.clubId); break;
+      case 'addMember':          result = _isAdmin(ctx) ? addMember(p, ctx)    : _denied(); break;
+      case 'updateMember':       result = _isAdmin(ctx) ? updateMember(p, ctx) : _denied(); break;
+      case 'deleteMember':       result = _isAdmin(ctx) ? deleteMember(p.memberId, ctx) : _denied(); break;
       case 'bulkAddMembers': {
         if (typeof p.members === 'string') p.members = JSON.parse(p.members);
-        result = bulkAddMembers(p); break;
+        result = _isAdmin(ctx) ? bulkAddMembers(p, ctx) : _denied(); break;
       }
-      case 'getUsers':           result = getUsers(p.clubId); break;
-      case 'addUser':            result = addUser(p); break;
-      case 'updateUser':         result = updateUser(p); break;
-      case 'deleteUser':         result = deleteUser(p.email, p.clubId); break;
-      case 'getClubs':           result = getClubs(); break;
-      case 'addClub':            result = addClub(p); break;
-      case 'updateClub':         result = updateClub(p); break;
+      case 'getUsers':           result = _isAdmin(ctx) ? getUsers(ctx.clubId) : _denied(); break;
+      case 'addUser':            result = _isAdmin(ctx) ? addUser(p, ctx)      : _denied(); break;
+      case 'updateUser':         result = _isAdmin(ctx) ? updateUser(p, ctx)   : _denied(); break;
+      case 'deleteUser':         result = _isAdmin(ctx) ? deleteUser(p.email, ctx) : _denied(); break;
+      case 'getClubs':           result = _isSuperAdmin(ctx) ? getClubs()        : _denied(); break;
+      case 'addClub':            result = _isSuperAdmin(ctx) ? addClub(p)        : _denied(); break;
+      case 'updateClub':         result = _isSuperAdmin(ctx) ? updateClub(p)     : _denied(); break;
       default: result = { success: false, error: 'Unknown action: ' + action };
     }
   } catch (err) {
@@ -82,6 +95,10 @@ function handleRequest(e) {
   }
   return result;
 }
+
+function _denied() { return { success: false, error: 'You do not have permission to do this.' }; }
+function _isAdmin(ctx) { const r = (ctx.role || '').toString().toLowerCase(); return r === 'admin' || r === 'superadmin'; }
+function _isSuperAdmin(ctx) { return (ctx.role || '').toString().toLowerCase() === 'superadmin'; }
 
 // ── Helpers ──────────────────────────────────────────────────
 function colVal(row, headers, name, fallbackIdx) {
@@ -100,6 +117,54 @@ function ensureCol(sheet, headers, colName) {
   sheet.getRange(1, headers.length + 1).setValue(colName);
   headers.push(colName);
   return headers;
+}
+
+// ── Sessions ─────────────────────────────────────────────────
+// Real server-side proof of login, replacing the old design where the
+// browser just told the server "I'm X in club Y" on every request with
+// nothing checking it was true. Stored in a Sheet (not CacheService) so
+// a login survives longer than CacheService's 6-hour cap - 90 days,
+// matching how long this app currently stays logged in via localStorage.
+function _sessionsSheet() {
+  let sheet = ss.getSheetByName('Sessions');
+  if (!sheet) {
+    sheet = ss.insertSheet('Sessions');
+    sheet.appendRow(['Token', 'Email', 'ClubID', 'Role', 'CreatedAt', 'ExpiresAt']);
+  }
+  return sheet;
+}
+
+function _genToken() {
+  return Utilities.getUuid().replace(/-/g, '') + Utilities.getUuid().replace(/-/g, '');
+}
+
+function _createSession(email, clubId, role) {
+  const sheet = _sessionsSheet();
+  const token = _genToken();
+  const now = new Date();
+  const expires = new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000);
+  sheet.appendRow([token, email, clubId, role || 'Member', now.toISOString(), expires.toISOString()]);
+  return token;
+}
+
+function _requireSession(token) {
+  if (!token) return null;
+  const sheet = ss.getSheetByName('Sessions');
+  if (!sheet) return null;
+  const data = sheet.getDataRange().getValues();
+  const headers = data[0];
+  const tIdx = headers.indexOf('Token');
+  const eIdx = headers.indexOf('Email');
+  const cIdx = headers.indexOf('ClubID');
+  const rIdx = headers.indexOf('Role');
+  const xIdx = headers.indexOf('ExpiresAt');
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][tIdx] !== token) continue;
+    const expires = new Date(data[i][xIdx]);
+    if (isNaN(expires.getTime()) || expires < new Date()) return null;
+    return { email: (data[i][eIdx] || '').toString(), clubId: (data[i][cIdx] || 'CL001').toString(), role: (data[i][rIdx] || '').toString() };
+  }
+  return null;
 }
 
 // ── Users ─────────────────────────────────────────────────────
@@ -187,9 +252,13 @@ function checkUser(email, password) {
     const gate = _checkClubAccess(clubId);
     if (!gate.ok) return { success: false, error: gate.error };
 
+    const role = data[i][rIdx];
+    const sessionToken = _createSession(data[i][eIdx], clubId, role);
+
     return {
       success: true,
-      user: { email: data[i][eIdx], name: data[i][nIdx], role: data[i][rIdx], clubId }
+      sessionToken,
+      user: { email: data[i][eIdx], name: data[i][nIdx], role, clubId }
     };
   }
   return { success: false, error: 'Email not authorised. Contact admin.' };
@@ -330,7 +399,8 @@ function signupClub(payload) {
   }
   tg('🆕 <b>New Club Attendance App Signup</b>\n\nClub: ' + payload.clubName + '\nAdmin: ' + payload.adminName + '\nEmail: ' + payload.adminEmail + '\nMobile: ' + payload.adminMobile);
 
-  return { success: true, clubId, user: { email: payload.adminEmail, name: payload.adminName, role: 'Admin', clubId } };
+  const sessionToken = _createSession(payload.adminEmail, clubId, 'Admin');
+  return { success: true, sessionToken, clubId, user: { email: payload.adminEmail, name: payload.adminName, role: 'Admin', clubId } };
 }
 
 function getUsers(clubId) {
@@ -348,7 +418,7 @@ function getUsers(clubId) {
   return { success: true, users };
 }
 
-function addUser(payload) {
+function addUser(payload, ctx) {
   if (!payload.email) return { success: false, error: 'Email required' };
   const sheet   = ss.getSheetByName('Users');
   const data    = sheet.getDataRange().getValues();
@@ -359,29 +429,37 @@ function addUser(payload) {
       return { success: false, error: 'Email already exists' };
   }
   headers = ensureCol(sheet, headers, 'ClubID');
+  // Only a SuperAdmin can hand out the SuperAdmin role - a club Admin
+  // can only create Admin/Member users within their own club.
+  let role = payload.role || 'Member';
+  if (role.toString().toLowerCase() === 'superadmin' && !_isSuperAdmin(ctx)) role = 'Admin';
   const row = headers.map(h => {
     if (h === 'EmailID')  return payload.email;
     if (h === 'UserName') return payload.name || '';
-    if (h === 'Role')     return payload.role || 'Member';
+    if (h === 'Role')     return role;
     if (h === 'Active')   return true;
-    if (h === 'ClubID')   return payload.clubId || 'CL001';
+    if (h === 'ClubID')   return ctx.clubId;
     return '';
   });
   sheet.appendRow(row);
   return { success: true };
 }
 
-function updateUser(payload) {
+function updateUser(payload, ctx) {
   const sheet   = ss.getSheetByName('Users');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const eIdx    = headers.indexOf('EmailID');
   for (let i = 1; i < data.length; i++) {
     if ((data[i][eIdx] || '').toString().toLowerCase() !== payload.email.toLowerCase()) continue;
-    if (rowClubId(data[i], headers) !== (payload.clubId || 'CL001')) continue;
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
     headers.forEach((h, j) => {
       if (h === 'UserName' && payload.name   !== undefined) sheet.getRange(i + 1, j + 1).setValue(payload.name);
-      if (h === 'Role'     && payload.role   !== undefined) sheet.getRange(i + 1, j + 1).setValue(payload.role);
+      if (h === 'Role'     && payload.role   !== undefined) {
+        let role = payload.role;
+        if (role.toString().toLowerCase() === 'superadmin' && !_isSuperAdmin(ctx)) role = 'Admin';
+        sheet.getRange(i + 1, j + 1).setValue(role);
+      }
       if (h === 'Active'   && payload.active !== undefined) sheet.getRange(i + 1, j + 1).setValue(payload.active);
     });
     return { success: true };
@@ -389,14 +467,14 @@ function updateUser(payload) {
   return { success: false, error: 'User not found' };
 }
 
-function deleteUser(email, clubId) {
+function deleteUser(email, ctx) {
   const sheet   = ss.getSheetByName('Users');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const eIdx    = headers.indexOf('EmailID');
   for (let i = 1; i < data.length; i++) {
     if ((data[i][eIdx] || '').toString().toLowerCase() !== email.toLowerCase()) continue;
-    if (rowClubId(data[i], headers) !== (clubId || 'CL001')) continue;
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
     sheet.deleteRow(i + 1);
     return { success: true };
   }
@@ -494,51 +572,51 @@ function _memberRow(headers, m, clubId, memberId) {
   return headers.map(h => map[h] !== undefined ? map[h] : '');
 }
 
-function addMember(payload) {
+function addMember(payload, ctx) {
   const sheet   = ss.getSheetByName('MemberMaster');
   let   data    = sheet.getDataRange().getValues();
   let   headers = data[0];
   headers = ensureCol(sheet, headers, 'ClubID');
-  const memberId = _nextMemberId(data, headers, payload.clubId);
-  sheet.appendRow(_memberRow(headers, payload, payload.clubId, memberId));
+  const memberId = _nextMemberId(data, headers, ctx.clubId);
+  sheet.appendRow(_memberRow(headers, payload, ctx.clubId, memberId));
   return { success: true, memberId };
 }
 
-function updateMember(payload) {
+function updateMember(payload, ctx) {
   const sheet   = ss.getSheetByName('MemberMaster');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const idIdx   = headers.indexOf('MemberID');
   for (let i = 1; i < data.length; i++) {
     if ((data[i][idIdx] || '').toString() !== payload.memberId) continue;
-    if (rowClubId(data[i], headers) !== (payload.clubId || 'CL001')) continue;
-    const row = _memberRow(headers, payload, payload.clubId, payload.memberId);
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
+    const row = _memberRow(headers, payload, ctx.clubId, payload.memberId);
     sheet.getRange(i + 1, 1, 1, row.length).setValues([row]);
     return { success: true };
   }
   return { success: false, error: 'Member not found' };
 }
 
-function deleteMember(memberId, clubId) {
+function deleteMember(memberId, ctx) {
   const sheet   = ss.getSheetByName('MemberMaster');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const idIdx   = headers.indexOf('MemberID');
   for (let i = 1; i < data.length; i++) {
     if ((data[i][idIdx] || '').toString() !== memberId) continue;
-    if (rowClubId(data[i], headers) !== (clubId || 'CL001')) continue;
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
     sheet.deleteRow(i + 1);
     return { success: true };
   }
   return { success: false, error: 'Member not found' };
 }
 
-function bulkAddMembers(payload) {
+function bulkAddMembers(payload, ctx) {
   const sheet   = ss.getSheetByName('MemberMaster');
   let   data    = sheet.getDataRange().getValues();
   let   headers = data[0];
   headers = ensureCol(sheet, headers, 'ClubID');
-  const clubId  = payload.clubId || 'CL001';
+  const clubId  = ctx.clubId;
   const mode    = payload.mode   || 'replace';
 
   if (mode === 'replace') {
@@ -592,12 +670,12 @@ function getMeetings(clubId) {
   return { success: true, meetings };
 }
 
-function addMeeting(payload) {
+function addMeeting(payload, ctx) {
   const sheet   = ss.getSheetByName('Meetings');
   let   data    = sheet.getDataRange().getValues();
   let   headers = data[0];
   headers = ensureCol(sheet, headers, 'ClubID');
-  const clubId  = payload.clubId || 'CL001';
+  const clubId  = ctx.clubId;
 
   let lastNum = 0;
   for (let i = 1; i < data.length; i++) {
@@ -619,7 +697,7 @@ function addMeeting(payload) {
     if (h === 'MeetingSubName') return payload.meetingSubName || '';
     if (h === 'Location')       return payload.location || '';
     if (h === 'Remarks')        return payload.remarks || '';
-    if (h === 'CreatedBy')      return payload.createdBy || '';
+    if (h === 'CreatedBy')      return ctx.email;
     if (h === 'CreatedOn')      return now;
     if (h === 'ClubID')         return clubId;
     return '';
@@ -628,13 +706,14 @@ function addMeeting(payload) {
   return { success: true, meetingId };
 }
 
-function updateMeeting(payload) {
+function updateMeeting(payload, ctx) {
   const sheet   = ss.getSheetByName('Meetings');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const idIdx   = headers.indexOf('MeetingID');
   for (let i = 1; i < data.length; i++) {
     if ((data[i][idIdx] || '').toString() !== payload.meetingId) continue;
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
     const set = (name, val) => { const j = headers.indexOf(name); if (j >= 0) sheet.getRange(i + 1, j + 1).setValue(val); };
     set('MeetingDate',    payload.meetingDate);
     set('MeetingTime',    payload.meetingTime || '');
@@ -647,23 +726,35 @@ function updateMeeting(payload) {
   return { success: false, error: 'Meeting not found' };
 }
 
-function deleteMeeting(meetingId) {
+function deleteMeeting(meetingId, ctx) {
   const sheet   = ss.getSheetByName('Meetings');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
   const idIdx   = headers.indexOf('MeetingID');
   for (let i = 1; i < data.length; i++) {
-    if ((data[i][idIdx] || '').toString() === meetingId) {
-      sheet.deleteRow(i + 1);
-      return { success: true };
-    }
+    if ((data[i][idIdx] || '').toString() !== meetingId) continue;
+    if (rowClubId(data[i], headers) !== ctx.clubId) continue;
+    sheet.deleteRow(i + 1);
+    return { success: true };
   }
   return { success: false, error: 'Meeting not found' };
 }
 
 // ── Attendance ────────────────────────────────────────────────
-function getAttendance(meetingId) {
+function getAttendance(meetingId, ctx) {
   if (!meetingId) return { success: false, error: 'No meetingId' };
+  const meetSheet = ss.getSheetByName('Meetings');
+  const meetData  = meetSheet.getDataRange().getValues();
+  const meetHeaders = meetData[0];
+  const midIdx = meetHeaders.indexOf('MeetingID');
+  let meetingOk = false;
+  for (let i = 1; i < meetData.length; i++) {
+    if ((meetData[i][midIdx] || '').toString() === meetingId && rowClubId(meetData[i], meetHeaders) === ctx.clubId) {
+      meetingOk = true; break;
+    }
+  }
+  if (!meetingOk) return { success: false, error: 'Meeting not found' };
+
   const sheet   = ss.getSheetByName('Attendance');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
@@ -679,7 +770,19 @@ function getAttendance(meetingId) {
   return { success: true, attendance: rows };
 }
 
-function saveAttendance(payload) {
+function saveAttendance(payload, ctx) {
+  const meetSheet = ss.getSheetByName('Meetings');
+  const meetData  = meetSheet.getDataRange().getValues();
+  const meetHeaders = meetData[0];
+  const midIdx = meetHeaders.indexOf('MeetingID');
+  let meetingOk = false;
+  for (let i = 1; i < meetData.length; i++) {
+    if ((meetData[i][midIdx] || '').toString() === payload.meetingId && rowClubId(meetData[i], meetHeaders) === ctx.clubId) {
+      meetingOk = true; break;
+    }
+  }
+  if (!meetingOk) return { success: false, error: 'Meeting not found' };
+
   const sheet   = ss.getSheetByName('Attendance');
   const data    = sheet.getDataRange().getValues();
   const headers = data[0];
@@ -703,7 +806,7 @@ function saveAttendance(payload) {
   payload.records.forEach(rec => {
     const key = payload.meetingId + '|' + rec.memberId;
     const vals = [payload.meetingId, rec.memberId, rec.memberPresent,
-      rec.spousePresent, rec.kidsCount || 0, payload.updatedBy, now,
+      rec.spousePresent, rec.kidsCount || 0, ctx.email, now,
       rec.memberConfirmed || false, rec.spouseConfirmed || false];
     if (existingMap[key]) {
       sheet.getRange(existingMap[key], 2, 1, 9).setValues([vals]);
@@ -713,7 +816,7 @@ function saveAttendance(payload) {
     }
   });
 
-  _activateTrialIfNeeded(payload.clubId);
+  _activateTrialIfNeeded(ctx.clubId);
 
   return { success: true };
 }
@@ -871,7 +974,18 @@ function addClub(payload) {
 
   // Auto-add admin user
   if (payload.adminEmail) {
-    addUser({ email: payload.adminEmail, name: payload.adminName || '', role: 'Admin', clubId });
+    const usersSheet = ss.getSheetByName('Users');
+    let userHeaders = usersSheet.getRange(1, 1, 1, usersSheet.getLastColumn()).getValues()[0];
+    userHeaders = ensureCol(usersSheet, userHeaders, 'ClubID');
+    const uRow = userHeaders.map(h => {
+      if (h === 'EmailID')  return payload.adminEmail;
+      if (h === 'UserName') return payload.adminName || '';
+      if (h === 'Role')     return 'Admin';
+      if (h === 'Active')   return true;
+      if (h === 'ClubID')   return clubId;
+      return '';
+    });
+    usersSheet.appendRow(uRow);
   }
 
   // Add default settings row
