@@ -28,14 +28,10 @@ const LS = {
 };
 
 // ── API helper (JSONP — bypasses GAS redirect CORS block) ──
-const PUBLIC_ACTIONS = ['checkUser', 'forgotPassword', 'resetPassword', 'signupClub'];
-
 function api(params) {
-  // Every action except the 4 pre-login ones now carries the real session
-  // token issued at login, instead of a client-claimed clubId the server
-  // used to just trust.
-  if (State.user?.sessionToken && PUBLIC_ACTIONS.indexOf(params.action) < 0) {
-    params = { ...params, sessionToken: State.user.sessionToken };
+  // Auto-inject clubId for all authenticated calls
+  if (State.user?.clubId && params.action !== 'checkUser') {
+    params = { ...params, clubId: State.user.clubId };
   }
   // Resolves with {success:false, error} on timeout/network failure instead
   // of rejecting — every caller already checks res.success/res.error (see
@@ -60,11 +56,7 @@ function api(params) {
       if (s) s.remove();
     }
 
-    window[cbName] = (data) => {
-      cleanup();
-      if (data && data.sessionExpired) forceLogout('Session expired — please sign in again');
-      resolve(data);
-    };
+    window[cbName] = (data) => { cleanup(); resolve(data); };
 
     const script = document.createElement('script');
     script.id = cbName;
@@ -72,14 +64,6 @@ function api(params) {
     script.onerror = () => { cleanup(); resolve({ success: false, error: 'Failed to reach server' }); };
     document.head.appendChild(script);
   });
-}
-
-function forceLogout(message) {
-  LS.del('user');
-  State.user = null;
-  document.getElementById('app').style.display = 'none';
-  document.getElementById('login-screen').style.display = 'flex';
-  if (message) toast(message, 'error');
 }
 
 // ── UI helpers ─────────────────────────────────────────────
@@ -164,7 +148,7 @@ document.getElementById('login-btn').addEventListener('click', async () => {
   try {
     const result = await api({ action: 'checkUser', email, password });
     if (result.success) {
-      State.user = { ...result.user, sessionToken: result.sessionToken };
+      State.user = result.user;
       LS.set('user', State.user);
       await initApp();
     } else {
@@ -252,7 +236,7 @@ document.getElementById('signup-btn').addEventListener('click', async () => {
   try {
     const result = await api({ action: 'signupClub', clubName, city, adminName, adminEmail, adminMobile, password });
     if (result.success) {
-      State.user = { ...result.user, sessionToken: result.sessionToken };
+      State.user = result.user;
       LS.set('user', State.user);
       toast('Welcome! Your 30-day free trial has started.', 'success');
       await initApp();
@@ -897,7 +881,10 @@ Thank you! 🙏`;
 // ── LOGOUT ─────────────────────────────────────────────────
 document.getElementById('user-pill').addEventListener('click', () => {
   if (confirm('Logout?')) {
-    forceLogout();
+    LS.del('user');
+    State.user = null;
+    document.getElementById('app').style.display = 'none';
+    document.getElementById('login-screen').style.display = 'flex';
     document.getElementById('login-email').value = '';
   }
 });
