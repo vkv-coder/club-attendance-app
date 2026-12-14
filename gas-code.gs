@@ -64,9 +64,9 @@ function handleRequest(e) {
       case 'getSettings':        result = getSettings(ctx.clubId); break;
       case 'getMembers':         result = getMembers(ctx.clubId); break;
       case 'getMeetings':        result = getMeetings(ctx.clubId); break;
-      case 'addMeeting':         result = addMeeting(p, ctx); break;
-      case 'updateMeeting':      result = updateMeeting(p, ctx); break;
-      case 'deleteMeeting':      result = deleteMeeting(p.meetingId, ctx); break;
+      case 'addMeeting':         result = _isAdmin(ctx) ? addMeeting(p, ctx) : _denied(); break;
+      case 'updateMeeting':      result = _isAdmin(ctx) ? updateMeeting(p, ctx) : _denied(); break;
+      case 'deleteMeeting':      result = _isAdmin(ctx) ? deleteMeeting(p.meetingId, ctx) : _denied(); break;
       case 'getAttendance':      result = getAttendance(p.meetingId, ctx); break;
       case 'saveAttendance': {
         if (typeof p.records === 'string') p.records = JSON.parse(p.records);
