@@ -168,7 +168,19 @@ function _requireSession(token) {
 }
 
 // ── Users ─────────────────────────────────────────────────────
-function _pwHash(pw, salt) { return Utilities.base64Encode(pw + '|' + salt); }
+function _pwHash(pw, salt) {
+  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, pw + '|' + salt);
+  return 'v2:' + Utilities.base64Encode(digest);
+}
+
+// Verifies against either the new one-way v2 hash or a legacy reversible-Base64 value.
+// Legacy rows are decodable (that's the bug being fixed), so once we confirm one is
+// correct we immediately overwrite it with a real v2 hash -- transparent, no forced reset.
+function _pwVerify(pw, salt, stored) {
+  if (!stored) return false;
+  if (stored.indexOf('v2:') === 0) return _pwHash(pw, salt) === stored;
+  return Utilities.base64Encode(pw + '|' + salt) === stored;
+}
 
 // FORGOT PASSWORD (step 1: email a code)
 function forgotPassword(email) {
@@ -242,8 +254,11 @@ function checkUser(email, password) {
     // so existing manually-added users keep working without a forced reset.
     const storedPw = pIdx >= 0 ? (data[i][pIdx] || '') : '';
     if (storedPw) {
-      if (!password || _pwHash(password, email.toLowerCase()) !== storedPw) {
+      if (!password || !_pwVerify(password, email.toLowerCase(), storedPw)) {
         return { success: false, error: 'Incorrect password.' };
+      }
+      if (storedPw.indexOf('v2:') !== 0) {
+        sheet.getRange(i + 1, pIdx + 1).setValue(_pwHash(password, email.toLowerCase()));
       }
     }
     const clubId = cIdx >= 0 ? ((data[i][cIdx] || 'CL001').toString()) : 'CL001';
@@ -412,7 +427,7 @@ function getUsers(clubId) {
     if (!data[i][headers.indexOf('EmailID')]) continue;
     if (rowClubId(data[i], headers) !== (clubId || 'CL001')) continue;
     const obj = {};
-    headers.forEach((h, j) => obj[h] = data[i][j]);
+    headers.forEach((h, j) => { if (h !== 'Password') obj[h] = data[i][j]; });
     users.push(obj);
   }
   return { success: true, users };
