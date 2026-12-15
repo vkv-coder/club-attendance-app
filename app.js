@@ -633,6 +633,13 @@ async function openAttendance(meeting) {
   const isBoard = meeting.MeetingType === 'Board';
   State.meetingStarted = isMeetingStarted(meeting);
 
+  // Taking attendance is an admin-only action (matches the server-side gate) --
+  // hide Save and render the grid read-only for everyone else.
+  const attRole    = (State.user?.role || '').toLowerCase();
+  const attIsAdmin = attRole === 'admin' || attRole === 'superadmin';
+  const saveBtn = document.getElementById('save-attendance-btn');
+  if (saveBtn) saveBtn.style.display = attIsAdmin ? '' : 'none';
+
   // Show/hide "not started" banner
   let lockBanner = document.getElementById('att-lock-banner');
   if (!lockBanner) {
@@ -717,6 +724,9 @@ function renderAttendanceGrid(isMOM, isBoard) {
     header.innerHTML = `<span>Member / Spouse</span><span>Conf</span><span>Att</span><span>Kids</span>`;
   }
 
+  const role    = (State.user?.role || '').toLowerCase();
+  const isAdmin = role === 'admin' || role === 'superadmin';
+
   grid.innerHTML = displayMembers.map(m => {
     const rec = State.attendanceEdited[m.memberId] || {
       memberPresent: false, spousePresent: false, kidsCount: 0,
@@ -731,7 +741,7 @@ function renderAttendanceGrid(isMOM, isBoard) {
         <div class="tap-cell ${rec.memberPresent ? 'present' : 'absent'}${attLocked ? ' att-locked' : ''}"
              data-kind="matt" data-id="${m.memberId}">${attLocked ? '🔒' : (rec.memberPresent ? '✅' : '⬜')}</div>
         ${(!isBoard && !isMOM) ? `<div class="kids-cell"><input type="number" class="kids-count-input"
-          min="0" max="20" value="${rec.kidsCount}" data-id="${m.memberId}" inputmode="numeric"/></div>` : ''}
+          min="0" max="20" value="${rec.kidsCount}" data-id="${m.memberId}" inputmode="numeric"${isAdmin ? '' : ' disabled'}/></div>` : ''}
       </div>`;
 
     const sRow = (!isMOM && !isBoard && m.spouseName) ? `
@@ -746,6 +756,8 @@ function renderAttendanceGrid(isMOM, isBoard) {
 
     return `<div class="att-group" data-id="${m.memberId}">${mRow}${sRow}</div>`;
   }).join('');
+
+  if (!isAdmin) return; // view-only for non-admins -- server also rejects the save
 
   // Confirmation taps — always active
   grid.querySelectorAll('[data-kind="mconf"],[data-kind="sconf"]').forEach(cell => {
