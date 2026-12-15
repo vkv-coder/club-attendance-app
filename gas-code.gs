@@ -70,7 +70,7 @@ function handleRequest(e) {
       case 'getAttendance':      result = getAttendance(p.meetingId, ctx); break;
       case 'saveAttendance': {
         if (typeof p.records === 'string') p.records = JSON.parse(p.records);
-        result = saveAttendance(p, ctx); break;
+        result = _isAdmin(ctx) ? saveAttendance(p, ctx) : _denied(); break;
       }
       case 'getTodayEvents':     result = getTodayEvents(ctx.clubId); break;
       case 'getMonthlyAnalysis': result = getMonthlyAnalysis(p.month, p.year, ctx.clubId); break;
