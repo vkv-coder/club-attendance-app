@@ -96,6 +96,9 @@ body {
   flex-shrink: 0;
 }
 
+.app-footer{text-align:center;font-size:11px;color:var(--muted);padding:16px 12px 8px;line-height:1.7;}
+.app-footer a{color:var(--accent);font-weight:600;text-decoration:none;}
+
 /* ── Bottom Nav ── */
 .bottom-nav {
   position: fixed; bottom: 0; z-index: 100;
